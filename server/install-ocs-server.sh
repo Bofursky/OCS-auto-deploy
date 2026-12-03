@@ -17,6 +17,7 @@ readonly DB_HOST='127.0.0.1'
 readonly DB_PORT='5432'
 readonly BACKUP_JOB='/usr/local/sbin/ocs-db-backup.sh'
 readonly BACKUP_CRON='/etc/cron.d/ocs-db-backup'
+readonly OCS_BACKEND_PYTHON='/usr/lib/ocsinventory-backend/venv/bin/python'
 
 fail() { printf 'Błąd: %s\n' "$*" >&2; exit 1; }
 is_installed() { dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null | grep -qx installed; }
@@ -61,6 +62,23 @@ validate_tls_certificate() {
     cert_pub=$(openssl x509 -in "$cert_file" -pubkey -noout | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | awk '{print $1}')
     key_pub=$(openssl pkey -in "$key_file" -pubout -outform DER 2>/dev/null | sha256sum | awk '{print $1}')
     [[ -n $cert_pub && $cert_pub == "$key_pub" ]] || fail 'Klucz prywatny nie pasuje do certyfikatu.'
+}
+
+psycopg_driver_healthy() {
+    "$OCS_BACKEND_PYTHON" -c \
+        'import psycopg2; version = getattr(psycopg2, "__version__", None); assert isinstance(version, str) and version.strip()' \
+        >/dev/null 2>&1
+}
+
+check_api_endpoint() {
+    local http_status
+    http_status=$(curl --silent --show-error --insecure \
+        --connect-timeout 5 --max-time 15 \
+        --resolve "${api_fqdn}:443:127.0.0.1" \
+        --output /dev/null --write-out '%{http_code}' \
+        "https://${api_fqdn}/login/") || fail 'Nie udało się połączyć z lokalnym endpointem API OCS.'
+    [[ $http_status == 200 ]] || fail "Endpoint API OCS zwrócił HTTP $http_status zamiast HTTP 200; sprawdź logi Django/uWSGI."
+    printf 'Kontrola endpointu API OCS: HTTP %s.\n' "$http_status"
 }
 
 dry_run=no
@@ -287,6 +305,20 @@ printf '1\n%s\n%s\n%s\n%s\n%s\n' "$DB_HOST" "$DB_PORT" "$DB_NAME" "$DB_USER" "$d
     | /usr/share/ocsinventory-backend/tools/configure-ocsinventory-backend.sh
 unset db_password
 
+stage='kontrola sterownika PostgreSQL w venv OCS'
+[[ -x $OCS_BACKEND_PYTHON ]] || fail "Nie znaleziono interpretera venv backendu OCS: $OCS_BACKEND_PYTHON"
+if psycopg_driver_healthy; then
+    printf 'Sterownik PostgreSQL w venv OCS działa i udostępnia __version__.\n'
+else
+    printf 'Sterownik PostgreSQL w venv OCS jest uszkodzony lub niekompletny; wymuszam jego reinstalację.\n'
+    if ! "$OCS_BACKEND_PYTHON" -m pip install \
+        --force-reinstall --no-cache-dir 'psycopg2-binary>=2.9.9'; then
+        fail 'Nie udało się ponownie zainstalować psycopg2-binary w venv backendu OCS.'
+    fi
+    psycopg_driver_healthy || fail 'Kontrola psycopg2 nadal nie przechodzi po wymuszonej reinstalacji.'
+    printf 'Sterownik PostgreSQL został ponownie zainstalowany i przechodzi kontrolę importu.\n'
+fi
+
 stage='konfiguracja HTTPS, nazw DNS i API'
 backend_conf='/etc/nginx/sites-available/ocsinventory-backend'
 backend_backup="${backend_conf}.pre-ocs-deploy.$(date +%Y%m%d%H%M%S)"
@@ -386,6 +418,7 @@ nginx -t
 systemctl enable --now nginx
 systemctl restart uwsgi
 systemctl reload nginx
+check_api_endpoint
 
 stage='harmonogram kopii bazy'
 install -d -o root -g root -m 0700 "$backup_dir"
